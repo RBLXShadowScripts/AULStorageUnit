@@ -1,0 +1,502 @@
+name: Steam Blob Delivery
+
+# what this does, in order:
+#   1. gets a CLEAN Among Us build from Steam (newest, or an exact old depot manifest)
+#   2. drops CleanPatch.zip on top of it, replacing the files it contains
+#   3. builds the normal manifest + compressed blobs from the patched folder
+#   4. ALSO builds app.zip = the whole patched game, strongest lzma
+#   5. publishes both to the release and commits the manifests
+#
+# app.zip is deliberately NOT in the manifest. it's a convenience download.
+# read STEAM-WORKFLOW.md before the first run.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "release tag and manifest-<ver>.json name (e.g. 20I)"
+        type: string
+        required: true
+      source:
+        description: "where the clean game comes from"
+        type: choice
+        required: true
+        default: "steam (newest public build)"
+        options:
+          - "steam (newest public build)"
+          - "steam (exact depot manifest)"
+          - "link (direct zip/rar url)"
+      manifest_id:
+        description: "ONLY exact-manifest mode: depot 945361 manifest id from SteamDB"
+        type: string
+        required: false
+      link:
+        description: "ONLY link mode: direct download url of a clean game zip/rar"
+        type: string
+        required: false
+      branch:
+        description: "steam branch for newest mode (public, public-beta, public-previous)"
+        type: string
+        required: false
+        default: "public"
+      steam_guard_code:
+        description: "OPTIONAL: current 5-character code from the Steam mobile app (paste it and run right away)"
+        type: string
+        required: false
+      base_manifest:
+        description: "base for the don't-re-upload trick: latest = newest in versions.json, none = fresh full base, or a manifest file name"
+        type: string
+        required: false
+        default: "latest"
+      mark_as_latest:
+        description: "make this the newest version in versions.json"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: blob-delivery
+  cancel-in-progress: false
+
+env:
+  ZIP_DICT: 256m
+  ZIP_WORDS: "273"
+  SZ: "C:\\Program Files\\7-Zip\\7z.exe"
+  STEAM_APP: "945360"
+  STEAM_DEPOT: "945361"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      VER: ${{ inputs.version }}
+      SOURCE_RAW: ${{ inputs.source }}
+      MANIFEST_ID: ${{ inputs.manifest_id }}
+      LINK: ${{ inputs.link }}
+      BRANCH: ${{ inputs.branch }}
+      STEAM_GUARD_INPUT: ${{ inputs.steam_guard_code }}
+      BASE_MANIFEST: ${{ inputs.base_manifest }}
+      MARK_LATEST: ${{ inputs.mark_as_latest }}
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: check the boxes, work out what we're doing
+        shell: python
+        env:
+          STEAM_USERNAME: ${{ secrets.SteamUsername }}
+          STEAM_PASSWORD: ${{ secrets.SteamPassword }}
+          BLOB_SEED: ${{ secrets.BlobFatherSeed }}
+        run: |
+          import json, os, re, sys
+
+          def safe_version(value):
+              return "".join(c if (c.isalnum() or c in ".-_") else "_" for c in value)
+
+          ver = os.environ["VER"].strip()
+          if not ver:
+              sys.exit("you left the version box empty, it has to be something")
+          if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", ver):
+              sys.exit(
+                  f"version looks weird ({ver!r}). spaces and most symbols aren't allowed "
+                  "because it has to work as a release tag and a manifest name. "
+                  "letter/number first, then letters, numbers, dots, dashes or underscores."
+              )
+
+          raw = os.environ.get("SOURCE_RAW", "")
+          if raw.startswith("steam"):
+              src = "steam"
+              mode = "manifest" if "exact" in raw else "latest"
+          elif raw.startswith("link"):
+              src = "link"
+              mode = "link"
+          else:
+              sys.exit(f"I don't know that source: {raw!r}")
+
+          if not os.environ.get("BLOB_SEED", "").strip():
+              sys.exit("the BlobFatherSeed secret is empty")
+
+          if src == "steam":
+              if not os.environ.get("STEAM_USERNAME", "").strip():
+                  sys.exit("SteamUsername secret is missing")
+              if not os.environ.get("STEAM_PASSWORD", "").strip():
+                  sys.exit("SteamPassword secret is missing")
+              if mode == "manifest":
+                  mid = os.environ.get("MANIFEST_ID", "").strip()
+                  if not mid.isdigit():
+                      sys.exit("exact-manifest mode needs a numeric Steam depot manifest id")
+                  print("exact steam manifest:", mid)
+              else:
+                  branch = (os.environ.get("BRANCH") or "public").strip()
+                  print("steam newest build, branch:", branch)
+          else:
+              if not os.environ.get("LINK", "").strip():
+                  sys.exit("link mode needs a direct download link")
+              print("link mode, url is", os.environ["LINK"])
+
+          if not os.path.isfile("CleanPatch.zip"):
+              sys.exit("CleanPatch.zip isn't in the repo. Commit it before running this.")
+
+          try:
+              with open("versions.json", encoding="utf-8-sig") as f:
+                  base_latest = json.load(f).get("latest", "")
+          except FileNotFoundError:
+              base_latest = ""
+          except Exception as e:
+              sys.exit(f"couldn't read versions.json: {e}")
+
+          base_input = (os.environ.get("BASE_MANIFEST") or "latest").strip()
+          lowered = base_input.lower()
+          explicit = False
+          if lowered in ("", "latest", "auto"):
+              base = f"manifest-{safe_version(base_latest)}.json" if base_latest else ""
+              print("base manifest: latest ->", base or "(none)")
+          elif lowered in ("none", "no", "fresh"):
+              base = ""
+              print("base manifest: none, this run becomes the fresh base")
+          else:
+              base = base_input
+              explicit = True
+              print("base manifest:", base)
+
+          if base and not os.path.isfile(base):
+              if explicit:
+                  sys.exit(
+                      f"base manifest {base!r} isn't in the repo. If you wiped the old manifests, "
+                      "set base_manifest to 'none' for the first run so it becomes the new base."
+                  )
+              # "latest" pointed at a manifest that is gone (usually after a wipe).
+              # A full upload is safe, just big, so don't block the run.
+              print(f"warning: {base} is gone, so this run becomes a fresh full base instead")
+              base = ""
+
+          game_dir = os.path.join(os.environ["RUNNER_TEMP"], "game")
+          os.makedirs(game_dir, exist_ok=True)
+
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"VER={ver}\n")
+              f.write(f"SRC={src}\n")
+              f.write(f"STEAM_MODE={mode}\n")
+              f.write(f"BASE_LATEST={base_latest}\n")
+              f.write(f"PREV_MANIFEST={base}\n")
+              f.write(f"GAME_DIR={game_dir}\n")
+              f.write(f"STEAMCMD={os.path.join(os.environ['RUNNER_TEMP'], 'steamcmd', 'steamcmd.exe')}\n")
+
+          print("version:", ver, "| source:", src, "| mode:", mode)
+          print("base manifest:", base, "| latest currently points at:", base_latest or "(nothing)")
+
+      - name: work out the steam guard code
+        if: env.SRC == 'steam'
+        shell: pwsh
+        env:
+          STEAM_SHARED_SECRET: ${{ secrets.SteamSharedSecret }}
+          STEAM_GUARD_CODE: ${{ secrets.SteamGuardCode }}
+        run: |
+          $code = ""
+          if ($env:STEAM_GUARD_INPUT) {
+            $code = $env:STEAM_GUARD_INPUT.Trim()
+            Write-Output "using the steam guard code you typed into the run box"
+          } elseif ($env:STEAM_SHARED_SECRET) {
+            $env:STEAM_SHARED_SECRET = $env:STEAM_SHARED_SECRET.Trim()
+            $code = (python tools/steam_guard.py).Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $code) { throw "couldn't make a steam guard code" }
+            Write-Output "made a guard code from the mobile shared secret"
+          } elseif ($env:STEAM_GUARD_CODE) {
+            $code = $env:STEAM_GUARD_CODE.Trim()
+            Write-Output "using the one-time guard code from secrets"
+          } else {
+            Write-Output "no steam guard code available (fine only if the account has no steam guard)"
+          }
+          if ($code) {
+            Write-Output "::add-mask::$code"
+            "GUARD_CODE=$code" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
+      - name: get steamcmd
+        if: env.SRC == 'steam'
+        shell: pwsh
+        run: |
+          $dir = Split-Path $env:STEAMCMD
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $zip = Join-Path $env:RUNNER_TEMP "steamcmd.zip"
+          Invoke-WebRequest -Uri "https://steamcdn-a.akamaihd.net/client/installer/steamcmd.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          if (-not (Test-Path $env:STEAMCMD)) { throw "steamcmd.exe didn't come out of the zip" }
+          Write-Output "letting steamcmd update itself..."
+          $bootLog = Join-Path $env:RUNNER_TEMP "steamcmd-bootstrap.log"
+          & $env:STEAMCMD +quit *> $bootLog
+          Get-Content $bootLog -Tail 8
+          if (-not (Test-Path $env:STEAMCMD)) { throw "steamcmd disappeared after its first run" }
+
+      - name: download the newest build from steam
+        if: env.SRC == 'steam' && env.STEAM_MODE == 'latest'
+        shell: pwsh
+        env:
+          STEAM_USERNAME: ${{ secrets.SteamUsername }}
+          STEAM_PASSWORD: ${{ secrets.SteamPassword }}
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP "steam-update.log"
+          $steamArgs = @(
+            "+@ShutdownOnFailedCommand", "1",
+            "+@NoPromptForPassword", "1",
+            "+force_install_dir", $env:GAME_DIR,
+            "+login", $env:STEAM_USERNAME, $env:STEAM_PASSWORD
+          )
+          if ($env:GUARD_CODE) { $steamArgs += $env:GUARD_CODE }
+          $steamArgs += @("+app_update", $env:STEAM_APP)
+          if ($env:BRANCH -and $env:BRANCH -ne "public") { $steamArgs += @("-beta", $env:BRANCH) }
+          $steamArgs += @("validate", "+quit")
+
+          & $env:STEAMCMD @steamArgs *> $log
+          $code = $LASTEXITCODE
+          Get-Content $log -Tail 35
+          if ($code -ne 0) { throw "steamcmd exited with $code" }
+          if (-not (Test-Path (Join-Path $env:GAME_DIR "Among Us.exe"))) {
+            throw "steamcmd finished but there's no Among Us.exe. scroll up for the steam error."
+          }
+          Write-Output "steam gave us Among Us.exe"
+
+      - name: download that exact steam build
+        if: env.SRC == 'steam' && env.STEAM_MODE == 'manifest'
+        shell: pwsh
+        env:
+          STEAM_USERNAME: ${{ secrets.SteamUsername }}
+          STEAM_PASSWORD: ${{ secrets.SteamPassword }}
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP "steam-depot.log"
+          $steamArgs = @(
+            "+@ShutdownOnFailedCommand", "1",
+            "+@NoPromptForPassword", "1",
+            "+login", $env:STEAM_USERNAME, $env:STEAM_PASSWORD
+          )
+          if ($env:GUARD_CODE) { $steamArgs += $env:GUARD_CODE }
+          $steamArgs += @("+download_depot", $env:STEAM_APP, $env:STEAM_DEPOT, $env:MANIFEST_ID, "+quit")
+
+          & $env:STEAMCMD @steamArgs *> $log
+          $code = $LASTEXITCODE
+          Get-Content $log -Tail 35
+          if ($code -ne 0) { throw "steamcmd exited with $code" }
+
+          $exe = Get-ChildItem -Path (Split-Path $env:STEAMCMD) -Recurse -File -Filter "Among Us.exe" |
+                 Sort-Object { $_.FullName.Length } | Select-Object -First 1
+          if (-not $exe) {
+            throw "steamcmd didn't leave an Among Us.exe behind. old manifests can be blocked, see the log."
+          }
+
+          Write-Output "found the depot at $($exe.Directory.FullName)"
+          robocopy $exe.Directory.FullName $env:GAME_DIR /E /NFL /NDL /NJH /NJS /NP | Out-Null
+          if ($LASTEXITCODE -ge 8) { throw "robocopy failed with $LASTEXITCODE" }
+
+      - name: download the link you gave me
+        if: env.SRC == 'link'
+        shell: pwsh
+        run: |
+          $payload = Join-Path $env:RUNNER_TEMP "payload.bin"
+          curl.exe -fL -sS --retry 4 --retry-delay 15 --retry-all-errors -o $payload $env:LINK
+          if ($LASTEXITCODE -ne 0) { throw "download failed" }
+          $bytes = (Get-Item $payload).Length
+          Write-Output "got $([math]::Round($bytes / 1MB)) MB"
+          if ($bytes -lt 52428800) { throw "that's too small to be the game" }
+
+          $raw = Join-Path $env:RUNNER_TEMP "raw"
+          $unpackLog = Join-Path $env:RUNNER_TEMP "unpack.log"
+          & $env:SZ x $payload "-o$raw" -y *> $unpackLog
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content $unpackLog -Tail 20
+            throw "couldn't unpack that file"
+          }
+
+          $exe = Get-ChildItem -Path $raw -Recurse -File -Filter "Among Us.exe" |
+                 Sort-Object { $_.FullName.Length } | Select-Object -First 1
+          if (-not $exe) { throw "no Among Us.exe anywhere inside that download" }
+          robocopy $exe.Directory.FullName $env:GAME_DIR /E /NFL /NDL /NJH /NJS /NP | Out-Null
+          if ($LASTEXITCODE -ge 8) { throw "robocopy failed with $LASTEXITCODE" }
+
+      - name: drop CleanPatch.zip on top of the game (this replaces files)
+        shell: pwsh
+        run: |
+          $patchLog = Join-Path $env:RUNNER_TEMP "patch-extract.log"
+          & $env:SZ x "CleanPatch.zip" "-o$env:GAME_DIR" -y *> $patchLog
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content $patchLog -Tail 20
+            throw "couldn't unpack CleanPatch.zip"
+          }
+          python tools/verify_clean_patch.py --zip "CleanPatch.zip" --game "$env:GAME_DIR"
+          if ($LASTEXITCODE -ne 0) { throw "CleanPatch didn't overwrite every file it should have" }
+
+      - name: remove steamcmd bookkeeping so it doesn't end up in the release
+        shell: pwsh
+        run: |
+          Get-ChildItem -Path $env:GAME_DIR -Recurse -File -Filter "*.acf" -ErrorAction SilentlyContinue |
+            Remove-Item -Force
+          foreach ($junk in @("steamapps", "appcache", "steamcmd")) {
+            $p = Join-Path $env:GAME_DIR $junk
+            if (Test-Path $p) { Remove-Item -Recurse -Force $p }
+          }
+          $count = (Get-ChildItem -Path $env:GAME_DIR -Recurse -File | Measure-Object).Count
+          Write-Output "the patched game folder has $count files"
+          if ($count -lt 50) { throw "that doesn't look like Among Us, refusing to make a release" }
+
+      - name: build the manifest and the new blobs
+        shell: pwsh
+        env:
+          BLOB_SEED: ${{ secrets.BlobFatherSeed }}
+        run: |
+          $press = Join-Path $env:RUNNER_TEMP "press"
+          New-Item -ItemType Directory -Force -Path $press | Out-Null
+          $baseUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:VER"
+
+          $genArgs = @(
+            "tools/generate_release.py",
+            "--input", "$env:GAME_DIR",
+            "--output", "$press",
+            "--seed", "$env:BLOB_SEED",
+            "--version", "$env:VER",
+            "--base-url", "$baseUrl",
+            "--exclude", "app.zip"
+          )
+          if ($env:PREV_MANIFEST) {
+            Write-Output "only uploading files that differ from $env:PREV_MANIFEST"
+            $genArgs += @("--previous", "$env:PREV_MANIFEST")
+          } else {
+            Write-Output "no previous manifest: this release is the fresh full base"
+          }
+          if (Test-Path "versions.json") {
+            $genArgs += @("--versions-file", "versions.json")
+          }
+
+          python @genArgs
+          if ($LASTEXITCODE -ne 0) { throw "the manifest generator said no" }
+          "PRESS_DIR=$press" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: squish the whole patched game into app.zip (strongest lzma)
+        shell: pwsh
+        run: |
+          $appZip = Join-Path $env:RUNNER_TEMP "app.zip"
+          if (Test-Path $appZip) { Remove-Item $appZip -Force }
+          $log = Join-Path $env:RUNNER_TEMP "zip.log"
+
+          Push-Location $env:GAME_DIR
+          try {
+            & $env:SZ a -tzip -mm=LZMA -mx=9 "-md=$env:ZIP_DICT" "-mfb=$env:ZIP_WORDS" -mmt=2 $appZip "*" *> $log
+            $code = $LASTEXITCODE
+          } finally {
+            Pop-Location
+          }
+
+          Get-Content $log -Tail 8
+          if ($code -ne 0) { throw "7z couldn't make app.zip" }
+
+          $testLog = Join-Path $env:RUNNER_TEMP "zip-test.log"
+          & $env:SZ t $appZip *> $testLog
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content $testLog -Tail 20
+            throw "app.zip failed its own test"
+          }
+
+          python tools/verify_app_zip.py --zip $appZip --game $env:GAME_DIR
+          if ($LASTEXITCODE -ne 0) { throw "app.zip doesn't match the game folder" }
+
+      - name: put the manifests in the repo
+        shell: python
+        run: |
+          import json, os, shutil
+
+          press, ver = os.environ["PRESS_DIR"], os.environ["VER"]
+          safe = "".join(c if (c.isalnum() or c in ".-_") else "_" for c in ver)
+
+          shutil.copyfile(os.path.join(press, "manifest.json"), "manifest.json")
+          shutil.copyfile(os.path.join(press, f"manifest-{safe}.json"), f"manifest-{safe}.json")
+          shutil.copyfile(os.path.join(press, "versions.json"), "versions.json")
+
+          # keep the list newest first like the existing file, without
+          # reordering the older entries
+          with open("versions.json", encoding="utf-8") as f:
+              versions = json.load(f)
+          new_entry = [v for v in versions["versions"] if v.get("version") == ver]
+          others = [v for v in versions["versions"] if v.get("version") != ver]
+          versions["versions"] = new_entry[:1] + others
+          with open("versions.json", "w", encoding="utf-8") as f:
+              json.dump(versions, f, indent=2)
+
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"SAFE_VER={safe}\n")
+          print("manifests copied into the repo")
+
+      - name: respect the latest checkbox
+        if: env.MARK_LATEST != 'true'
+        shell: python
+        run: |
+          import json, os
+
+          old = os.environ.get("BASE_LATEST", "").strip()
+          with open("versions.json", encoding="utf-8") as f:
+              d = json.load(f)
+          if old:
+              d["latest"] = old
+          with open("versions.json", "w", encoding="utf-8") as f:
+              json.dump(d, f, indent=2)
+          print("old version rerun: latest stays on", old or "(nothing)")
+
+      - name: make sure the release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$env:VER" *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create "$env:VER" --title "AUL Storage $env:VER" --notes ""
+            if ($LASTEXITCODE -ne 0) { throw "couldn't create the release" }
+          }
+
+      - name: upload the new blobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $blobs = @(Get-ChildItem -Path (Join-Path $env:PRESS_DIR "blobs") -File)
+          if ($blobs.Count -eq 0) {
+            Write-Output "nothing to upload, every blob is already online"
+            exit 0
+          }
+          Write-Output "$($blobs.Count) blob(s) are new or changed"
+          $paths = @($blobs | ForEach-Object { $_.FullName })
+          for ($i = 0; $i -lt $paths.Count; $i += 50) {
+            $last = [Math]::Min($i + 49, $paths.Count - 1)
+            $chunk = $paths[$i..$last]
+            Write-Output "uploading blobs $($i + 1)..$($last + 1) of $($paths.Count)"
+            gh release upload "$env:VER" @chunk --clobber
+            if ($LASTEXITCODE -ne 0) { throw "the blob upload failed" }
+          }
+
+      - name: upload app.zip next to the blobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$env:VER" (Join-Path $env:RUNNER_TEMP "app.zip") --clobber
+          if ($LASTEXITCODE -ne 0) { throw "the app.zip upload failed" }
+
+      - name: poke every link to make sure they all answer
+        run: |
+          Start-Sleep -Seconds 5
+          python tools/check_links.py --manifest "manifest-$env:SAFE_VER.json"
+          if ($LASTEXITCODE -ne 0) { throw "some manifest links are broken" }
+
+      - name: commit the manifests
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add manifest.json "manifest-$env:SAFE_VER.json" versions.json
+          git diff --cached --quiet
+          if ($LASTEXITCODE -eq 0) {
+            Write-Output "manifests unchanged, nothing to commit"
+          } else {
+            git commit -m "steam blob press ran, manifest now on $env:VER"
+            git pull --rebase --quiet origin "$env:GITHUB_REF_NAME"
+            git push origin "HEAD:$env:GITHUB_REF_NAME"
+          }
