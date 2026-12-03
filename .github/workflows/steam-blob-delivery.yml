@@ -1,15 +1,5 @@
 name: Steam Blob Delivery
 
-# what this does, in order:
-#   1. gets a CLEAN Among Us build from Steam (newest, or an exact old depot manifest)
-#   2. drops CleanPatch.zip on top of it, replacing the files it contains
-#   3. builds the normal manifest + compressed blobs from the patched folder
-#   4. ALSO builds app.zip = the whole patched game, strongest lzma
-#   5. publishes both to the release and commits the manifests
-#
-# app.zip is deliberately NOT in the manifest. it's a convenience download.
-# read STEAM-WORKFLOW.md before the first run.
-
 on:
   workflow_dispatch:
     inputs:
