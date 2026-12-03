@@ -232,7 +232,8 @@ jobs:
           Write-Output "letting steamcmd update itself..."
           $bootLog = Join-Path $env:RUNNER_TEMP "steamcmd-bootstrap.log"
           & $env:STEAMCMD +quit *> $bootLog
-          Get-Content $bootLog -Tail 8
+          Get-Content $bootLog
+          $global:LASTEXITCODE = 0
           if (-not (Test-Path $env:STEAMCMD)) { throw "steamcmd disappeared after its first run" }
 
       - name: download the newest build from steam
