@@ -162,8 +162,6 @@ jobs:
                       f"base manifest {base!r} isn't in the repo. If you wiped the old manifests, "
                       "set base_manifest to 'none' for the first run so it becomes the new base."
                   )
-              # "latest" pointed at a manifest that is gone (usually after a wipe).
-              # A full upload is safe, just big, so don't block the run.
               print(f"warning: {base} is gone, so this run becomes a fresh full base instead")
               base = ""
 
@@ -284,6 +282,7 @@ jobs:
           Write-Output "found the depot at $($exe.Directory.FullName)"
           robocopy $exe.Directory.FullName $env:GAME_DIR /E /NFL /NDL /NJH /NJS /NP | Out-Null
           if ($LASTEXITCODE -ge 8) { throw "robocopy failed with $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
 
       - name: download the link you gave me
         if: env.SRC == 'link'
@@ -309,6 +308,7 @@ jobs:
           if (-not $exe) { throw "no Among Us.exe anywhere inside that download" }
           robocopy $exe.Directory.FullName $env:GAME_DIR /E /NFL /NDL /NJH /NJS /NP | Out-Null
           if ($LASTEXITCODE -ge 8) { throw "robocopy failed with $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
 
       - name: drop CleanPatch.zip on top of the game (this replaces files)
         shell: pwsh
@@ -407,8 +407,6 @@ jobs:
           shutil.copyfile(os.path.join(press, f"manifest-{safe}.json"), f"manifest-{safe}.json")
           shutil.copyfile(os.path.join(press, "versions.json"), "versions.json")
 
-          # keep the list newest first like the existing file, without
-          # reordering the older entries
           with open("versions.json", encoding="utf-8") as f:
               versions = json.load(f)
           new_entry = [v for v in versions["versions"] if v.get("version") == ver]
@@ -440,10 +438,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $isLatest = if ($env:MARK_LATEST -eq 'true') { "true" } else { "false" }
           gh release view "$env:VER" *> $null
           if ($LASTEXITCODE -ne 0) {
-            gh release create "$env:VER" --title "AUL Storage $env:VER" --notes ""
+            gh release create "$env:VER" --title "AUL Storage $env:VER" --notes "" --latest=$isLatest
             if ($LASTEXITCODE -ne 0) { throw "couldn't create the release" }
+          } else {
+            gh release edit "$env:VER" --latest=$isLatest
+            if ($LASTEXITCODE -ne 0) { throw "couldn't update release latest flag" }
           }
 
       - name: upload the new blobs
