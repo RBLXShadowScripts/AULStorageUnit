@@ -2,6 +2,11 @@
   "latest": "19.1s",
   "versions": [
     {
+      "version": "19s",
+      "manifest": "manifest-19s.json",
+      "date": "2026-12-05T10:41:54Z"
+    },
+    {
       "version": "19.1s",
       "manifest": "manifest-19.1s.json",
       "date": "2026-12-03T14:49:55Z"
